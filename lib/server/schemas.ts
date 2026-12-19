@@ -87,7 +87,7 @@ export function firstIssueMessage(error: z.ZodError): string {
   const issue = error.issues[0];
   if (!issue) return 'The request could not be validated.';
   if (/unrecognized key/i.test(issue.message)) return 'The request contained unsupported fields.';
-  if (issue.code === z.ZodIssueCode.invalid_enum_value || /invalid enum value/i.test(issue.message)) {
+  if (issue.code === 'invalid_value') {
     return 'That provider is not supported by this build of Vox.';
   }
   if (issue.code === z.ZodIssueCode.too_small && issue.path.includes('messages')) {

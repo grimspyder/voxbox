@@ -1,0 +1,7 @@
+{
+  "git": {
+    "deploymentEnabled": {
+      "fix/shipped-dependency-audit": false
+    }
+  }
+}
