@@ -24,9 +24,10 @@ import {
   toggleFullscreen as togglePlatformFullscreen,
 } from '@/lib/native/fullscreen';
 
-type Status = 'OFFLINE' | 'LISTENING' | 'THINKING' | 'SPEAKING' | 'ERROR';
+type Status = 'OFFLINE' | 'READY' | 'LISTENING' | 'THINKING' | 'SPEAKING' | 'ERROR';
 const STATUS_LABEL: Record<Status, string> = {
   OFFLINE: 'SYSTEM OFFLINE',
+  READY: 'READY',
   LISTENING: 'LISTENING',
   THINKING: 'THINKING',
   SPEAKING: 'SPEAKING',
@@ -35,6 +36,7 @@ const STATUS_LABEL: Record<Status, string> = {
 
 const STATUS_COLOR: Record<Status, string> = {
   OFFLINE: '#777',
+  READY: '#aaa',
   LISTENING: '#ffd400',
   THINKING: '#ff8c00',
   SPEAKING: '#ff1a1a',
@@ -49,7 +51,9 @@ export default function KittDashboard() {
   // The response the user is reporting, or null when the sheet is closed (§53).
   const [reportTarget, setReportTarget] = useState<string | null>(null);
   const [settingsReady, setSettingsReady] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; retryVoice: boolean } | null>(null);
+  const [showTypedTranscript, setShowTypedTranscript] = useState(false);
+  const transcriptRef = useRef<HTMLDivElement>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [transcript, setTranscript] = useState<{ role: 'user' | 'assistant'; text: string }[]>([]);
   const [interim, setInterim] = useState('');
@@ -142,7 +146,7 @@ export default function KittDashboard() {
     setTranscript((t) => [...t.slice(-50), { role, text }]);
   }, []);
 
-  const startConversation = useCallback(async () => {
+  const startConversation = useCallback(async (mode: 'voice' | 'text') => {
     setError(null);
     let engine = engineRef.current;
     if (!engine) {
@@ -160,11 +164,12 @@ export default function KittDashboard() {
           setLatency(`${Math.round(t.firstPlayback - t.utteranceEnd)} ms`);
         }
       },
-      onError: (msg) => setError(msg),
+      onError: (message, source) => setError({ message, retryVoice: source === 'voice' || !!engineRef.current?.isVoiceEnabled() }),
       onNotice: (msg) => setNotice(msg),
       onMicrophoneReady: () => { void refreshMics(); },
       onSources: (s) => setSources(s),
-      });
+    }, mode);
+    return engine;
   }, [settings, handleTranscript, refreshMics]);
 
   const stopConversation = useCallback(() => {
@@ -181,6 +186,7 @@ export default function KittDashboard() {
   /** Clear the conversation context Vox is using (keeps the session running). */
   const newConversation = useCallback(() => {
     engineRef.current?.newConversation();
+    setShowTypedTranscript(false);
     setSources([]);
     setInterim('');
     setTranscript([]);
@@ -281,22 +287,24 @@ export default function KittDashboard() {
   }, []);
 
   const sendText = useCallback(async (text: string) => {
-    const engine = engineRef.current;
-    if (engine) {
-      synthEnvRef.current.active = true;
-      synthEnvRef.current.t0 = performance.now();
-      await engine.sendText(text);
-      synthEnvRef.current.active = false;
-    } else {
-      // auto-start conversation on first text input
-      await startConversation();
-      setTimeout(() => void engineRef.current?.sendText(text), 400);
-    }
+    setShowTypedTranscript(true);
+    setError(null);
+    const engine = engineRef.current ?? await startConversation('text');
+    await engine.sendText(text);
   }, [startConversation]);
+
+  useEffect(() => {
+    const panel = transcriptRef.current;
+    if (showTypedTranscript && panel) panel.scrollTop = panel.scrollHeight;
+  }, [showTypedTranscript, transcript]);
+
+  const voiceEnabled = engineRef.current?.isVoiceEnabled() ?? false;
+  const typingBusy = !voiceEnabled && machine.state === 'PROCESSING';
 
   // Derive status
   const status: Status = (() => {
     switch (machine.state) {
+      case 'IDLE': return 'READY';
       case 'LISTENING': return 'LISTENING';
       case 'PROCESSING': return 'THINKING';
       case 'SPEAKING': return 'SPEAKING';
@@ -424,9 +432,10 @@ export default function KittDashboard() {
       <DrivePanel />
 
       <div className="kitt-buttons" style={{ display: 'flex', gap: 8, marginBottom: 8, flexWrap: 'wrap', justifyContent: 'center', width: '100%' }}>
-        {machine.state === 'DISCONNECTED' ? (
-          <button onClick={() => void startConversation()} className="kitt-btn">▶ START CONVERSATION</button>
-        ) : (
+        {!voiceEnabled && (
+          <button onClick={() => void startConversation('voice')} disabled={typingBusy} className="kitt-btn">▶ START VOICE</button>
+        )}
+        {machine.state !== 'DISCONNECTED' && (
           <button onClick={stopConversation} className="kitt-btn">■ END</button>
         )}
         {machine.state !== 'DISCONNECTED' && (
@@ -456,7 +465,7 @@ export default function KittDashboard() {
         onSubmit={(e) => {
           e.preventDefault();
           const input = (e.currentTarget.elements.namedItem('msg') as HTMLInputElement);
-          if (input.value.trim()) {
+          if (!typingBusy && input.value.trim()) {
             void sendText(input.value);
             input.value = '';
           }
@@ -464,13 +473,15 @@ export default function KittDashboard() {
         style={{ display: 'flex', gap: 6, width: '100%', maxWidth: 480 }}
       >
         <input name="msg" placeholder="Type instead (optional)…" aria-label="Message Vox by text" className="kitt-input" />
-        <button type="submit" className="kitt-btn">SEND</button>
+        <button type="submit" disabled={typingBusy} className="kitt-btn">SEND</button>
       </form>
 
       {error && (
         <div role="alert" style={{ color: '#ff5b5b', fontSize: 13, margin: 8, maxWidth: '90vw', textAlign: 'center' }}>
-          {error}{' '}
-          <button className="kitt-btn" onClick={() => { setError(null); void startConversation(); }}>RETRY</button>
+          {error.message}{' '}
+          {error.retryVoice && (
+            <button className="kitt-btn" disabled={typingBusy} onClick={() => void startConversation('voice')}>RETRY</button>
+          )}
           <button className="kitt-btn" onClick={() => setError(null)}>DISMISS</button>
         </div>
       )}
@@ -491,8 +502,9 @@ export default function KittDashboard() {
       </div>
       </div>
 
-      {settings.display.showTranscript && (
-        <div style={{ width: 'min(92vw, 640px)', maxHeight: 180, overflowY: 'auto', fontSize: 13, color: '#aaa', margin: '8px 0' }}>
+      {(showTypedTranscript || settings.display.showTranscript) && (
+        <div ref={transcriptRef} role="region" aria-label="Conversation transcript" tabIndex={0}
+          style={{ width: 'min(92vw, 640px)', maxHeight: 180, overflowY: 'auto', overflowWrap: 'anywhere', fontSize: 13, color: '#aaa', margin: '8px 0' }}>
           {transcript.map((t, i) => (
             <div key={i} style={{ color: t.role === 'user' ? '#8ab4f8' : '#ff6b6b' }}>
               <b>{t.role === 'user' ? 'You' : 'Vox'}:</b> {t.text}

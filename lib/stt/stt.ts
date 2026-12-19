@@ -60,7 +60,7 @@ export class BrowserRecognition {
     rec.onerror = (e: any) => {
       const code = String(e.error || 'unknown');
       if (code === 'not-allowed' || code === 'service-not-allowed') {
-        h.onError?.('Speech recognition was blocked. Allow Microphone for this site, then reload. If permission is already allowed, switch Settings → SPEECH to OpenAI Whisper.');
+        h.onError?.('Speech recognition was blocked. Allow microphone access in your site or app settings, then select Retry. If it is already allowed, try OpenAI Whisper in Settings → SPEECH.');
       } else if (code === 'audio-capture') {
         h.onError?.('Speech recognition cannot access the selected microphone. Choose another input in Settings → AUDIO and refresh microphones.');
       } else if (code === 'network') {

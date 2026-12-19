@@ -175,7 +175,7 @@ interface Harness {
 
 const liveEngines: ConversationEngine[] = [];
 
-async function startEngine(settings = testSettings()): Promise<Harness> {
+async function startEngine(settings = testSettings(), mode: 'voice' | 'text' = 'voice'): Promise<Harness> {
   const engine = new ConversationEngine(settings);
   liveEngines.push(engine);
   const states: MachineSnapshot[] = [];
@@ -191,7 +191,7 @@ async function startEngine(settings = testSettings()): Promise<Harness> {
     onError: (message) => errors.push(message),
     onEchoDropped: (text) => echoes.push(text),
     onNotice: (message) => notices.push(message),
-  });
+  }, mode);
   await started;
   return { engine, states, transcript, errors, echoes, notices, started };
 }
@@ -326,32 +326,48 @@ describe('a dead network', () => {
 });
 
 describe('a device with no usable microphone', () => {
-  beforeEach(() => {
-    installStubs();
-    // Override the working stub above: this is the mic-less / blocked case.
-    Object.defineProperty(window.navigator, 'mediaDevices', {
-      value: {
-        getUserMedia: async () => {
-          throw Object.assign(new Error('Requested device not found'), { name: 'NotFoundError' });
-        },
-        enumerateDevices: async () => [],
-      },
-      configurable: true,
+  beforeEach(installStubs);
+
+  function rejectMic(name: string) {
+    vi.spyOn(navigator.mediaDevices, 'getUserMedia').mockImplementation(async () => {
+      getUserMediaCalls += 1;
+      throw new DOMException('Microphone request failed', name);
     });
+  }
+
+  it.each(['NotAllowedError', 'NotFoundError'])('completes two text-only turns without opening the mic (%s)', async (name) => {
+    rejectMic(name);
+    const h = await startEngine(testSettings(), 'text');
+    expect(getUserMediaCalls).toBe(0);
+
+    await h.engine.sendText('hello');
+    await h.engine.sendText('who are you?');
+    expect(h.transcript.map(({ role }) => role)).toEqual(['user', 'assistant', 'user', 'assistant']);
+    expect(h.transcript[1].text).toMatch(/all systems are operational/i);
+    expect(h.transcript[3].text).toMatch(/Vox/i);
+    expect(h.engine.machine.state).toBe('IDLE');
+    expect(h.engine.machine.history).toEqual(['DISCONNECTED', 'IDLE', 'PROCESSING', 'IDLE', 'PROCESSING']);
+    expect(h.errors).toEqual([]);
+    expect(spoken).toEqual([]);
+    // A delayed post-turn restart would still be an unwanted mic request.
+    await new Promise((r) => setTimeout(r, 750));
+    expect(getUserMediaCalls).toBe(0);
   });
 
-  it('still holds a full text conversation instead of parking in ERROR', async () => {
+  it.each([
+    ['NotAllowedError', /Microphone permission was blocked.*settings.*Retry/i],
+    ['NotFoundError', /No microphone found.*connect.*Retry/i],
+  ] as const)('reports a non-fatal, retryable explicit voice failure (%s)', async (name, guidance) => {
+    rejectMic(name);
     const h = await startEngine();
-    await h.engine.sendText('hello');
-    await until(() => h.transcript.some((t) => t.role === 'assistant'), 8000);
-
-    expect(h.transcript[0]).toEqual({ role: 'user', text: 'hello' });
-    // The problem is reported to the user...
-    expect(h.errors.length).toBeGreaterThan(0);
-    // ...but never as a machine fault, and the conversation completes normally.
-    expect(h.states.some((s) => s.state === 'ERROR')).toBe(false);
-    await until(() => h.engine.machine.state === 'IDLE', 8000);
+    expect(getUserMediaCalls).toBe(1);
+    expect(h.errors[0]).toMatch(guidance);
     expect(h.engine.machine.state).toBe('IDLE');
+    await h.engine.sendText('hello');
+    expect(h.transcript[1]?.text).toMatch(/all systems are operational/i);
+    expect(h.states.map((s) => s.state)).not.toContain('ERROR');
+    await new Promise((r) => setTimeout(r, 750));
+    expect(getUserMediaCalls).toBe(1);
   });
 });
 
