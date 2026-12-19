@@ -6,7 +6,7 @@ import { LLMClient, Turn, buildMessages } from '../llm/client';
 import { TTSClient } from '../tts/client';
 import { AudioPipeline } from '../audio/pipeline';
 import { registerSpeechOwner } from '../audio/speechBus';
-import { MicCapture } from '../stt/mic';
+import { MicCapture, openMicrophone } from '../stt/mic';
 import { BrowserRecognition, whisperTranscribe } from '../stt/stt';
 import { resolveSpeechConfig, speechKeyFallback, ResolvedSpeech } from '../stt/speechConfig';
 import { MachineSnapshot, ConvEvent, step, initialState } from './stateMachine';
@@ -42,7 +42,7 @@ export interface ConversationHandlers {
   onState?: (s: MachineSnapshot) => void;
   onTranscript?: (role: 'user' | 'assistant', text: string, interim?: boolean) => void;
   onLatency?: (t: LatencyTrace) => void;
-  onError?: (message: string) => void;
+  onError?: (message: string, source?: 'voice') => void;
   onMicrophoneReady?: () => void;
   /** Non-fatal, informational. Never parks the machine in ERROR. */
   onNotice?: (message: string) => void;
@@ -50,16 +50,6 @@ export interface ConversationHandlers {
   onEchoDropped?: (text: string) => void;
   /** Sources from an automatic live lookup for the turn just answered. */
   onSources?: (sources: Citation[]) => void;
-}
-
-/**
- * Conditions where speech input is unavailable but the app remains fully usable
- * by text. These must never park the machine in ERROR.
- */
-export function isMicrophoneProblem(message: string): boolean {
-  return /microphone (permission (was )?denied|permission is blocked|unavailable|could not be opened|found|is blocked)|no microphone|does not support microphone capture/i.test(
-    message,
-  );
 }
 
 export class ConversationEngine {
@@ -78,6 +68,7 @@ export class ConversationEngine {
   private ttsBusy = false;
   private llmDone = false;
   private started = false;
+  private voiceEnabled = false;
   private micLevelCb: ((level: number) => void) | null = null;
   private permissionStream: MediaStream | null = null;
   private suppressRecognitionRestart = false;
@@ -102,7 +93,9 @@ export class ConversationEngine {
     // A traffic warning must be able to cut both local speech and a cloud
     // MediaSource stream off mid-sentence; interrupt() also drops the remaining
     // assistant queue instead of letting old prose resume after the warning.
-    this.unregisterSpeechOwner = registerSpeechOwner(() => this.interrupt(false));
+    this.unregisterSpeechOwner = registerSpeechOwner(() => {
+      if (this.voiceEnabled) this.interrupt(false);
+    });
     this.pipeline.onEnded = () => this.onPlaybackDrained();
   }
 
@@ -116,26 +109,41 @@ export class ConversationEngine {
   }
 
   private err(message: string): void {
-    // A microphone problem is reported but must not put the machine into ERROR:
-    // the user can still type, and the status display should keep reflecting the
-    // conversation rather than reading SYSTEM FAULT. B-03 fixed this for
-    // permission denial only; the same dead end remained for a missing device, a
-    // blocked device, and an environment with no mediaDevices API at all.
-    if (isMicrophoneProblem(message)) {
-      this.handlers.onError?.(message);
-      if (this.machine.state === 'LISTENING') this.dispatch({ type: 'STOP_LISTENING' });
-      return;
-    }
     this.dispatch({ type: 'ERROR', message });
     this.handlers.onError?.(message);
   }
 
-  async start(handlers: ConversationHandlers): Promise<void> {
+  private releaseMicrophone(): void {
+    this.browserRec.stop();
+    this.mic.stop();
+    this.permissionStream?.getTracks().forEach((track) => track.stop());
+    this.permissionStream = null;
+  }
+
+  private voiceUnavailable(message: string): void {
+    this.voiceEnabled = false;
+    this.releaseMicrophone();
+    if (this.machine.state === 'LISTENING') this.dispatch({ type: 'STOP_LISTENING' });
+    this.handlers.onError?.(message, 'voice');
+  }
+
+  async start(handlers: ConversationHandlers, mode: 'voice' | 'text' = 'voice'): Promise<void> {
     this.handlers = handlers;
     this.started = true;
     this.dispatch({ type: 'ACTIVATE' });
-    this.pipeline.ensure();
+    if (mode === 'text') return;
+    this.voiceEnabled = true;
+    try {
+      this.pipeline.ensure();
+    } catch {
+      this.voiceUnavailable('Audio is unavailable in this browser. You can still type to Vox.');
+      return;
+    }
     await this.listen();
+  }
+
+  isVoiceEnabled(): boolean {
+    return this.voiceEnabled;
   }
 
   isActive(): boolean {
@@ -152,7 +160,7 @@ export class ConversationEngine {
    * being true. A single explicit flag cannot.
    */
   private canListen(): boolean {
-    if (!this.started) return false;
+    if (!this.started || !this.voiceEnabled) return false;
     if (this.suppressRecognitionRestart) return false;
     if (this.turnActive) return false;
     if (this.speakQueue.length > 0 || this.ttsBusy) return false;
@@ -163,7 +171,7 @@ export class ConversationEngine {
 
   /** Re-open the microphone the moment the post-playback guard expires. */
   private scheduleListenAfterGuard(delayMs?: number): void {
-    if (this.listenTimer) return;
+    if (!this.voiceEnabled || this.listenTimer) return;
     const wait = delayMs ?? Math.max(0, this.guardUntil - Date.now());
     this.listenTimer = setTimeout(() => {
       this.listenTimer = null;
@@ -178,7 +186,7 @@ export class ConversationEngine {
   private endTurn(guardMs = POST_PLAYBACK_GUARD_MS): void {
     this.turnActive = false;
     this.suppressRecognitionRestart = false;
-    this.guardUntil = Date.now() + guardMs;
+    this.guardUntil = this.voiceEnabled ? Date.now() + guardMs : 0;
   }
 
   /** Begin listening for the next user utterance. */
@@ -201,49 +209,46 @@ export class ConversationEngine {
     this.dispatch({ type: 'START_LISTENING' });
     if (this.settings.stt.provider === 'browser') {
       if (!this.browserRec.supported) {
-        this.err('This browser does not support speech recognition. Use Chrome or Edge, or switch Settings → SPEECH to OpenAI Whisper.');
+        this.voiceUnavailable('This browser does not support speech recognition. Use Chrome or Edge, or switch Settings → SPEECH to OpenAI Whisper.');
         return;
       }
       try {
-        // Explicitly request permission before Web Speech API. This makes the
-        // browser prompt appear from the user's START click instead of silently
-        // failing inside speech recognition.
+        // Request permission only after the user explicitly enables voice.
         this.permissionStream?.getTracks().forEach((track) => track.stop());
-        this.permissionStream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: this.settings.mic.deviceId ? { exact: this.settings.mic.deviceId } : undefined, echoCancellation: this.settings.mic.echoCancellation, noiseSuppression: this.settings.mic.noiseSuppression, autoGainControl: this.settings.mic.autoGainControl } });
-        this.reportEchoCancellation(this.permissionStream);
-        this.handlers.onMicrophoneReady?.();
-      } catch (e) {
-        const name = e instanceof DOMException ? e.name : '';
-        if (name === 'NotFoundError') {
-          this.err('No microphone found. Connect a microphone and choose it in Settings → AUDIO.');
-        } else if (name === 'NotAllowedError' || name === 'SecurityError') {
-          this.err('Microphone permission was blocked. Click the lock icon beside the address, set Microphone to Allow, then reload.');
-        } else {
-          this.err('Microphone could not be opened: ' + (e instanceof Error ? e.message : String(e)));
+        this.permissionStream = null;
+        const stream = await openMicrophone(this.settings.mic);
+        if (turn !== this.turnId || !this.canListen()) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
         }
-        return;
+        this.permissionStream = stream;
+        this.reportEchoCancellation(stream);
+        this.handlers.onMicrophoneReady?.();
+        this.browserRec.start({
+          onResult: (text, isFinal) => {
+            // Ignore callbacks from a recognizer that ended as the turn began.
+            if (turn !== this.turnId || !this.canListen()) return;
+            this.handlers.onTranscript?.('user', text, !isFinal);
+            if (isFinal && text.trim()) {
+              this.suppressRecognitionRestart = true;
+              void this.handleUtterance(text.trim(), 'voice');
+            }
+          },
+          onError: (message) => {
+            if (turn === this.turnId && this.voiceEnabled) this.voiceUnavailable(message);
+          },
+          onEnd: () => {
+            if (turn !== this.turnId || !this.voiceEnabled || this.suppressRecognitionRestart) return;
+            if (this.machine.state === 'LISTENING' && !this.ttsBusy) {
+              this.dispatch({ type: 'STOP_LISTENING' });
+              // Auto-restart only after a genuine idle recognition end.
+              this.scheduleListenAfterGuard(250);
+            }
+          },
+        });
+      } catch (e) {
+        if (turn === this.turnId && this.voiceEnabled) this.voiceUnavailable(friendlyProviderError(e));
       }
-      this.browserRec.start({
-        onResult: (text, isFinal) => {
-          // Ignore callbacks from a recognizer that ended as the turn began.
-          if (turn !== this.turnId || !this.canListen()) return;
-          this.handlers.onTranscript?.('user', text, !isFinal);
-          if (isFinal && text.trim()) {
-            this.suppressRecognitionRestart = true;
-            void this.handleUtterance(text.trim(), 'voice');
-          }
-        },
-        onError: (m) => this.err(m),
-        onEnd: () => {
-          if (turn !== this.turnId || this.suppressRecognitionRestart) return;
-          if (this.machine.state === 'LISTENING' && !this.ttsBusy) {
-            this.dispatch({ type: 'STOP_LISTENING' });
-            // Auto-restart only after a genuine idle recognition end. listen()
-            // applies the guard, so this cannot reopen onto Vox's own tail.
-            this.scheduleListenAfterGuard(250);
-          }
-        },
-      });
     } else {
       try {
         await this.mic.start(
@@ -256,7 +261,7 @@ export class ConversationEngine {
             // A spoken interruption, as opposed to the INTERRUPT button. It gets a
             // shorter guard because the user is already mid-sentence.
             onBargeIn: () => this.interrupt(true),
-            onError: (m) => this.err(m),
+            onError: (message) => this.voiceUnavailable(message),
           },
           {
             deviceId: this.settings.mic.deviceId,
@@ -269,10 +274,14 @@ export class ConversationEngine {
             playbackLevel: () => (this.pipeline.hasOutput ? this.pipeline.rms() : 0),
           },
         );
+        if (!this.voiceEnabled) {
+          this.mic.stop();
+          return;
+        }
         this.echoCancellationActive = this.mic.echoCancellationGranted();
         this.reportEchoCancellation();
       } catch (e) {
-        this.err(friendlyProviderError(e));
+        if (turn === this.turnId && this.voiceEnabled) this.voiceUnavailable(friendlyProviderError(e));
       }
     }
   }
@@ -356,6 +365,7 @@ export class ConversationEngine {
    */
   async handleUtterance(text: string, source: 'text' | 'voice' = 'text'): Promise<void> {
     if (!text.trim() || !this.started) return;
+    const speak = this.voiceEnabled;
 
     // Backstop for whatever survived the turn gate: if the transcript is what Vox
     // was just saying, it came from the speaker, not from the user. Answering it
@@ -371,9 +381,11 @@ export class ConversationEngine {
     this.turnActive = true;
     this.guardUntil = 0;
     this.suppressRecognitionRestart = true;
-    this.browserRec.stop();
-    this.pipeline.stop(); // in case anything is playing
-    this.tts.stop(); // ...and silence any device voice still speaking
+    if (speak) {
+      this.browserRec.stop();
+      this.pipeline.stop(); // in case anything is playing
+      this.tts.stop(); // ...and silence any device voice still speaking
+    }
     this.speakQueue = [];
     this.ttsBusy = false;
     this.llmDone = false;
@@ -432,16 +444,16 @@ export class ConversationEngine {
           this.latency.llmFirstToken = performance.now();
         }
         this.handlers.onTranscript?.('assistant', full, true);
-        this.queueFrom(full, false);
+        if (speak && this.voiceEnabled) this.queueFrom(full, false);
       }
       this.llmDone = true;
-      this.queueFrom(full, true); // flush tail
+      if (speak && this.voiceEnabled) this.queueFrom(full, true); // flush tail
       if (full.trim()) {
         this.history.push({ role: 'assistant', content: full.trim() });
         this.handlers.onTranscript?.('assistant', full.trim(), false);
       }
       if (!this.ttsBusy && this.speakQueue.length === 0) {
-        // provider returned nothing speakable
+        // A text-only turn (or an empty voice reply) has no playback to drain.
         this.dispatch({ type: 'PLAYBACK_ENDED' });
         this.endTurn();
         void this.listen();
@@ -565,6 +577,7 @@ export class ConversationEngine {
   }
 
   async sendText(text: string): Promise<void> {
+    if (text.trim() && this.machine.state === 'ERROR') this.dispatch({ type: 'RESET' });
     await this.handleUtterance(text);
   }
 
@@ -583,8 +596,8 @@ export class ConversationEngine {
     this.unregisterSpeechOwner?.();
     this.unregisterSpeechOwner = null;
     this.pipeline.stop();
-    this.browserRec.stop();
-    this.mic.stop();
+    this.voiceEnabled = false;
+    this.releaseMicrophone();
     this.speakQueue = [];
     this.ttsBusy = false;
     this.turnActive = false;

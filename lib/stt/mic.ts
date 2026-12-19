@@ -33,6 +33,35 @@ export interface MicOptions {
   playbackLevel?: () => number;
 }
 
+/** Open the selected input and give both speech providers the same retry guidance. */
+export async function openMicrophone(opts: Pick<MicOptions, 'deviceId' | 'echoCancellation' | 'noiseSuppression' | 'autoGainControl'>): Promise<MediaStream> {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error('Microphone capture is unavailable here. Use the app or a supported browser over HTTPS. You can still type to Vox.');
+  }
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      audio: {
+        deviceId: opts.deviceId ? { exact: opts.deviceId } : undefined,
+        echoCancellation: opts.echoCancellation,
+        noiseSuppression: opts.noiseSuppression,
+        autoGainControl: opts.autoGainControl,
+      },
+    });
+  } catch (e) {
+    const name = e instanceof DOMException ? e.name : '';
+    if (name === 'NotAllowedError' || name === 'SecurityError') {
+      throw new Error('Microphone permission was blocked. Allow microphone access in your site or app settings, then select Retry. You can still type to Vox.');
+    }
+    if (name === 'NotFoundError') {
+      throw new Error('No microphone found. Connect a microphone, then select Retry. You can still type to Vox.');
+    }
+    if (name === 'OverconstrainedError') {
+      throw new Error('The selected microphone is unavailable. Choose another input in Settings → AUDIO, then select Retry.');
+    }
+    throw new Error('Microphone could not be opened. Check that it is connected and not in use by another app, then select Retry.');
+  }
+}
+
 export class MicCapture {
   private stream: MediaStream | null = null;
   private recordingStream: MediaStream | null = null;
@@ -75,21 +104,7 @@ export class MicCapture {
       this.reset();
       return;
     }
-    try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          deviceId: opts.deviceId ? { exact: opts.deviceId } : undefined,
-          echoCancellation: opts.echoCancellation,
-          noiseSuppression: opts.noiseSuppression,
-          autoGainControl: opts.autoGainControl,
-        },
-      });
-    } catch (e) {
-      const name = e instanceof DOMException ? e.name : '';
-      if (name === 'NotAllowedError') throw new Error('Microphone permission denied. Enable it in your browser settings to speak with me.');
-      if (name === 'NotFoundError') throw new Error('No microphone found. Connect one and try again.');
-      throw new Error('Microphone unavailable: ' + (e instanceof Error ? e.message : String(e)));
-    }
+    this.stream = await openMicrophone(opts);
     const Ctor: typeof AudioContext = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     this.ctx = new Ctor();
     // Voice-focused monitoring path: remove rumble and very high-frequency
