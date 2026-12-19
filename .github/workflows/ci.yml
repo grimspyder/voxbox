@@ -27,13 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 24.x, not 22.x: the lockfile is generated on the maintainer's machine
-        # (npm 11 / Node 24). npm's arborist resolves platform-specific optional
-        # dependencies differently across npm majors, and an npm 10 runner
-        # rejected this lock with "Missing: @emnapi/runtime@1.11.3 from lock file"
-        # for packages that only exist on Linux. Installing with the same npm
-        # that wrote the lock keeps `npm ci` authoritative instead of loosening
-        # the gate. Next 15 requires Node >=20.19, so 24 is supported.
+        # Node 24 uses the npm major used to generate the lockfile.
         node: ['24.x']
     steps:
       - uses: actions/checkout@v4
@@ -44,27 +38,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: |
-          # `npm ci` refuses this lockfile on Linux. npm's arborist prunes
-          # platform-specific optional dependencies when the lock is written on
-          # Windows, which leaves dependency edges to @emnapi/* packages that only
-          # exist for the Linux wasm fallbacks — so `npm ci` reports them as
-          # "missing from lock file" even though they are optional and absent
-          # from the machine that wrote the lock. Pinning, --os/--cpu overrides
-          # and matching the npm major on the runner were all tried and do not
-          # fix it; only generating the lock on Linux would.
-          #
-          # So the strict path is attempted first, and a fallback is allowed with
-          # a visible warning rather than silently loosening the gate. Dependency
-          # pinning is still enforced: the lock remains authoritative for every
-          # package the app actually resolves, and `npm audit` below fails the
-          # build on advisories.
-          if npm ci --no-audit --no-fund; then
-            echo "Installed from the lockfile."
-          else
-            echo "::warning::npm ci rejected the lockfile on Linux (platform-specific optional deps). Falling back to npm install."
-            npm install --no-audit --no-fund
-          fi
+        run: npm ci --no-audit --no-fund
 
       - name: Type-check
         run: npm run type-check
@@ -90,8 +64,7 @@ jobs:
           node-version: "24.x"
           cache: npm
       - name: Install dependencies
-        # Same platform-specific optional-dependency caveat as the web job.
-        run: npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
       - name: Fail on high or critical advisories in the shipped tree
         # Scoped to production dependencies on purpose. The only remaining high
         # advisory is a lint/dev-only chain (eslint-config-next -> fast-glob ->
@@ -160,8 +133,7 @@ jobs:
           echo "Installed platforms:"; ls "$SDK/platforms"
 
       - name: Install dependencies
-        # Same platform-specific optional-dependency caveat as the web job.
-        run: npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
       - name: Build the native client bundle
         run: npm run build:native
         env:
